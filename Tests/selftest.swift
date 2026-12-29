@@ -9,8 +9,15 @@ func startTests(_ app: AppDelegate, output: URL) {
     func snapshot(_ window: NSWindow?, _ name: String) {
         guard let view = window?.contentView else { return check("snapshot \(name)", false) }
         view.layoutSubtreeIfNeeded()
-        let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-        view.cacheDisplay(in: view.bounds, to: rep)
+        let content = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        view.cacheDisplay(in: view.bounds, to: content)
+        // 투명도를 볼 수 있도록 왼쪽은 흰색, 오른쪽은 어두운 배경 위에 그린다.
+        let image = NSImage(size: view.bounds.size, flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill()
+            NSColor.darkGray.setFill(); NSRect(x: rect.midX, y: 0, width: rect.width / 2, height: rect.height).fill()
+            return content.draw(in: rect)
+        }
+        let rep = NSBitmapImageRep(data: image.tiffRepresentation!)!
         try! rep.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent(name + ".png"))
     }
     let m = app.model
@@ -29,10 +36,16 @@ func startTests(_ app: AppDelegate, output: URL) {
         func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
         await wait(0.5)
         check("first launch asks for a password", m.phase == .setup)
+        check("no login item before setup", !FileManager.default.fileExists(atPath: app.loginItem.file.path))
         snapshot(app.lockWindows.first, "setup")
         m.setPassword("12", "12"); check("short password rejected", m.phase == .setup)
         m.setPassword("1234", "1235"); check("mismatch rejected", m.phase == .setup)
         m.setPassword("1234", "1234"); check("password saved, locked", m.phase == .locked)
+        let agent = NSDictionary(contentsOf: app.loginItem.file)
+        check("starts at login after setup", agent?["RunAtLoad"] as? Bool == true
+              && agent?["ProgramArguments"] as? [String] == ["/Applications/맥타이머.app/Contents/MacOS/MacTimer"])
+        check("not registered outside Applications",
+              !LoginItem(bundlePath: "/Volumes/맥타이머/맥타이머.app", home: "/Users/x").isInstalled)
         check("cannot terminate without password", app.applicationShouldTerminate(NSApp) == .terminateCancel)
         m.unlock("9999"); check("wrong password stays locked", m.phase == .locked)
         await wait(0.3); snapshot(app.lockWindows.first, "locked")
@@ -40,11 +53,17 @@ func startTests(_ app: AppDelegate, output: URL) {
         check("lock windows removed", app.lockWindows.isEmpty)
         await wait(1.4)
         check("time is counted", m.used > 1 && abs(m.used + m.remaining - sessionLimit) < 0.001)
-        let screen = NSScreen.screens[0].frame.size, panel = app.timerPanel!.frame.size
-        check("timer covers a quarter of the screen",
-              abs(panel.width * panel.height / (screen.width * screen.height) - 0.25) < 0.01)
+        let screen = NSScreen.screens[0].frame.size, panel = app.timerPanel!
+        check("timer is small", panel.frame.width * panel.frame.height < screen.width * screen.height * 0.02)
+        check("timer is see-through", !panel.isOpaque && panel.backgroundColor == .clear)
+        let view = panel.contentView as! TimerView, top = panel.frame.maxY
+        snapshot(panel, "timer")
+        view.setHovering(true)
+        check("hover opens downward", panel.frame.height > 60 && abs(panel.frame.maxY - top) < 0.01)
+        snapshot(panel, "timer-hover")
+        view.setHovering(false)
+        check("closes again", panel.frame.height < 50 && abs(panel.frame.maxY - top) < 0.01)
         check("no alarm before the warning", !app.alarm.isRinging)
-        snapshot(app.timerPanel, "timer")
         await wait(1.2); snapshot(app.timerPanel, "warning")
         check("warning alarm rings", app.alarm.isRinging)
         await wait(2)
@@ -58,6 +77,9 @@ func startTests(_ app: AppDelegate, output: URL) {
         check("correct password stops the alarm", !app.alarm.isRinging)
         m.lockNow(); check("lock now without alarm", m.phase == .locked && !app.alarm.isRinging)
         check("alarm sounds exist", NSSound(named: "Glass") != nil && NSSound(named: "Ping") != nil)
+        m.unlock("1234"); app.timerPanel!.setFrameOrigin(NSPoint(x: 100, y: 200)); m.lockNow()
+        m.unlock("1234"); check("moved position is kept", app.timerPanel!.frame.origin == NSPoint(x: 100, y: 200))
+        m.lockNow()
         for _ in 1...6 {
             m.unlock("1234"); check("one timer, no lock window", visible() == (0, 1))
             m.lockNow(); check("one lock window, no timer", visible() == (1, 0))
