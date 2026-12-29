@@ -4,13 +4,17 @@ import Security
 
 // MARK: - 설정
 
-/// 한 번 암호를 입력했을 때 쓸 수 있는 시간(초). 바꾸려면 10을 원하는 분으로 고치고 ./build.sh 를 다시 실행하세요.
+/// 시간 선택 화면에 처음 나오는 시간과, 고를 수 있는 범위(초).
 #if TEST
-let sessionLimit: TimeInterval = 4
+let defaultLimit: TimeInterval = 4
+let limitRange: ClosedRange<TimeInterval> = 4...(180 * 60)
 #else
-let sessionLimit: TimeInterval = 10 * 60
+let defaultLimit: TimeInterval = 10 * 60
+let limitRange: ClosedRange<TimeInterval> = (5 * 60)...(180 * 60)
 #endif
-let warningTime: TimeInterval = min(60, sessionLimit / 2)
+let limitStep: TimeInterval = 5 * 60
+/// 시간을 고르지 않고 이만큼 지나면 다시 잠근다.
+let choosingTimeout: TimeInterval = 60
 let maxFailures = 5
 let failureDelay: TimeInterval = 30
 
@@ -57,10 +61,11 @@ struct PasswordStore {
 // MARK: - 상태
 
 final class Model {
-    enum Phase { case setup, locked, running }
+    enum Phase { case setup, locked, choosing, running }
 
     private(set) var phase: Phase
     private(set) var used: TimeInterval = 0
+    private(set) var limit = defaultLimit
     private(set) var timeUp = false
     var message = "" { didSet { onMessage?() } }
 
@@ -72,6 +77,7 @@ final class Model {
 
     private let store: PasswordStore
     private var startedAt: TimeInterval = 0
+    private var choosingSince: TimeInterval = 0
     private var warned = false
     private var failures = 0
     private var blockedUntil: TimeInterval = 0
@@ -81,7 +87,8 @@ final class Model {
         phase = store.isSet ? .locked : .setup
     }
 
-    var remaining: TimeInterval { max(0, sessionLimit - used) }
+    var remaining: TimeInterval { max(0, limit - used) }
+    var warningTime: TimeInterval { min(60, limit / 2) }
 
     func setPassword(_ first: String, _ second: String) {
         guard phase == .setup else { return }
@@ -98,6 +105,19 @@ final class Model {
 
     func unlock(_ password: String) {
         guard phase == .locked, check(password) else { return }
+        limit = defaultLimit
+        choosingSince = now()
+        change(to: .choosing)
+    }
+
+    func adjustLimit(by delta: TimeInterval) {
+        guard phase == .choosing else { return }
+        limit = min(max(limit + delta, limitRange.lowerBound), limitRange.upperBound)
+        choosingSince = now()
+    }
+
+    func start() {
+        guard phase == .choosing else { return }
         used = 0
         warned = false
         timeUp = false
@@ -110,13 +130,14 @@ final class Model {
     }
 
     func lockNow() {
-        guard phase == .running else { return }
+        guard phase == .running || phase == .choosing else { return }
         change(to: .locked)
     }
 
     func tick() {
+        if phase == .choosing, now() - choosingSince > choosingTimeout { lockNow() }
         guard phase == .running else { return }
-        used = min(sessionLimit, now() - startedAt)
+        used = min(limit, now() - startedAt)
         if remaining <= 0 {
             timeUp = true
             change(to: .locked)
@@ -275,6 +296,7 @@ final class LockView: NSView {
     private let password = NSSecureTextField()
     private let confirm = NSSecureTextField()
     private let message = label(size: 15, color: .orange)
+    private let minutes = label(size: 56, bold: true)
     private let isSetup: Bool
     var firstField: NSView { password }
 
@@ -282,7 +304,8 @@ final class LockView: NSView {
         self.model = model
         isSetup = model.phase == .setup
         super.init(frame: .zero)
-        if showsForm { buildForm(notice: notice) }
+        guard showsForm else { return }
+        if model.phase == .choosing { buildChooser() } else { buildForm(notice: notice) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -292,14 +315,45 @@ final class LockView: NSView {
         dirtyRect.fill()
     }
 
-    func refresh() { message.stringValue = model.message.isEmpty ? " " : model.message }
+    func refresh() {
+        message.stringValue = model.message.isEmpty ? " " : model.message
+        minutes.stringValue = "\(Int(model.limit / 60))분"
+    }
+
+    /// 암호를 맞게 입력한 다음에만 나오는 시간 선택 화면. Return, Esc, 위·아래 화살표로도 쓸 수 있다.
+    private func buildChooser() {
+        let gray = NSColor(white: 0.72, alpha: 1), dark = NSColor(white: 0.3, alpha: 1)
+        let less = FlatButton("−", size: 26, fill: dark, textColor: .white, target: self, action: #selector(decrease))
+        let more = FlatButton("+", size: 26, fill: dark, textColor: .white, target: self, action: #selector(increase))
+        let start = FlatButton("시작하기", size: 15, fill: .orange, textColor: .black, target: self, action: #selector(startSession))
+        let cancel = FlatButton("취소", size: 14, fill: .clear, textColor: gray, target: self, action: #selector(cancelChoice))
+        less.keyEquivalent = "\u{F701}"
+        more.keyEquivalent = "\u{F700}"
+        start.keyEquivalent = "\r"
+        cancel.keyEquivalent = "\u{1b}"
+        let picker = NSStackView(views: [less, minutes, more])
+        picker.spacing = 10
+        NSLayoutConstraint.activate([
+            less.widthAnchor.constraint(equalToConstant: 56), less.heightAnchor.constraint(equalToConstant: 48),
+            more.widthAnchor.constraint(equalToConstant: 56), more.heightAnchor.constraint(equalToConstant: 48),
+            minutes.widthAnchor.constraint(equalToConstant: 188),
+        ])
+        place([label("⏳", size: 44), label("몇 분 동안 쓸까요?", size: 30, bold: true),
+               label("5분씩 바꿀 수 있어요. (5분 ~ 180분)", size: 15, color: gray), picker, start, cancel],
+              start: start, second: cancel, wide: [start, cancel])
+    }
+
+    @objc private func decrease() { model.adjustLimit(by: -limitStep); refresh() }
+    @objc private func increase() { model.adjustLimit(by: limitStep); refresh() }
+    @objc private func startSession() { model.start() }
+    @objc private func cancelChoice() { model.lockNow() }
 
     private func buildForm(notice: String?) {
         let gray = NSColor(white: 0.72, alpha: 1)
         let title = isSetup ? "부모님 암호 만들기" : model.timeUp ? "시간이 다 됐어요" : "맥이 잠겨 있어요"
         let subtitle = isSetup ? "이 암호를 아는 사람만 사용 시간을 줄 수 있어요."
-            : "암호를 입력하면 \(Int(sessionLimit / 60))분 동안 쓸 수 있어요."
-        let start = FlatButton(isSetup ? "암호 저장" : "시작하기", size: 15, fill: .orange, textColor: .black,
+            : "부모님이 암호를 입력하면 쓸 수 있어요."
+        let start = FlatButton(isSetup ? "암호 저장" : "확인", size: 15, fill: .orange, textColor: .black,
                                target: self, action: #selector(submit))
         let quit = FlatButton(isSetup ? "종료" : "암호 입력 후 앱 종료", size: 14, fill: .clear, textColor: gray,
                               target: self, action: #selector(quitApp))
@@ -325,6 +379,10 @@ final class LockView: NSView {
         rows += [message, start, quit]
         if let notice = notice { rows.append(label(notice, size: 13, color: gray)) }
 
+        place(rows, start: start, second: quit, wide: [password, confirm, start, quit].filter(rows.contains))
+    }
+
+    private func place(_ rows: [NSView], start: NSView, second: NSView, wide: [NSView]) {
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.spacing = 14
@@ -334,9 +392,9 @@ final class LockView: NSView {
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
             start.heightAnchor.constraint(equalToConstant: 34),
-            quit.heightAnchor.constraint(equalToConstant: 28),
+            second.heightAnchor.constraint(equalToConstant: 28),
         ]
-        for view in [password, confirm, start, quit] where rows.contains(view) {
+        for view in wide {
             constraints.append(view.widthAnchor.constraint(equalToConstant: 320))
         }
         NSLayoutConstraint.activate(constraints)
@@ -376,9 +434,9 @@ final class TimerView: NSView {
     private let warning = label("곧 잠겨요!", size: 12, bold: true)
     private var button: FlatButton!
     private var hovering = false
-    private var urgent: Bool { model.remaining <= warningTime }
+    private var urgent: Bool { model.remaining <= model.warningTime }
     /// 1분 남으면 처음 10초 동안은 마우스를 올리지 않아도 펼쳐 둔다.
-    private var expanded: Bool { hovering || (urgent && model.remaining > warningTime - 10) }
+    private var expanded: Bool { hovering || (urgent && model.remaining > model.warningTime - 10) }
 
     init(model: Model) {
         self.model = model
@@ -431,7 +489,7 @@ final class TimerView: NSView {
         // 두 숫자의 합이 항상 제한 시간과 같도록 한쪽에서 다른 쪽을 계산한다.
         let seconds = Int(model.used)
         used.stringValue = clock(seconds)
-        left.stringValue = clock(Int(sessionLimit) - seconds)
+        left.stringValue = clock(Int(model.limit) - seconds)
         button.isHidden = !expanded
         warning.isHidden = !expanded || !urgent
         let height = expanded ? Self.expandedHeight : Self.compactHeight
@@ -564,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let notice = loginItem.isInstalled ? nil : "자동 시작은 앱을 응용 프로그램 폴더로 옮겨 실행해야 켜져요."
             let view = LockView(model: model, showsForm: index == 0, notice: notice)
             window.contentView = view
-            window.initialFirstResponder = index == 0 ? view.firstField : nil
+            window.initialFirstResponder = index == 0 && model.phase != .choosing ? view.firstField : nil
             window.setFrame(frame, display: true)
             #if !TEST
             window.level = .screenSaver
