@@ -7,12 +7,26 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 APP="$WORK/$NAME"
 mkdir -p "$APP/Contents/MacOS"
-# 애플 실리콘과 인텔 맥 모두에서 실행되도록 두 가지를 합친다.
-swiftc -O -swift-version 5 -target arm64-apple-macos13.0 Sources/main.swift -o "$WORK/arm64" & ARM=$!
-swiftc -O -swift-version 5 -target x86_64-apple-macos13.0 Sources/main.swift -o "$WORK/x86_64" & INTEL=$!
+# 애플 실리콘(macOS 11 이상)과 인텔(OS X 10.11 이상)에서 모두 실행되도록 두 가지를 합친다.
+swiftc -O -swift-version 5 -target arm64-apple-macos11.0 Sources/main.swift -o "$WORK/arm64" & ARM=$!
+swiftc -O -swift-version 5 -target x86_64-apple-macos10.11 Sources/main.swift -Xlinker -rpath -Xlinker @executable_path/../Frameworks -o "$WORK/x86_64" & INTEL=$!
 wait $ARM
 wait $INTEL
 lipo -create "$WORK/arm64" "$WORK/x86_64" -output "$APP/Contents/MacOS/MacTimer"
+
+# macOS 10.14.4 미만에는 Swift 라이브러리가 없으므로 필요한 것만 앱에 넣는다.
+# 새 macOS에서는 /usr/lib/swift 의 것을 먼저 쓴다.
+LIBS="$(dirname "$(dirname "$(xcrun --find swiftc)")")/lib/swift-5.0/macosx"
+mkdir -p "$APP/Contents/Frameworks"
+copy_libs() {
+  local lib
+  for lib in $(otool -L "$1" | sed -n 's#^[[:space:]]*@rpath/\(libswift[^ ]*\.dylib\).*#\1#p' | sort -u); do
+    [[ -e "$APP/Contents/Frameworks/$lib" ]] && continue
+    lipo "$LIBS/$lib" -thin x86_64 -output "$APP/Contents/Frameworks/$lib" 2>/dev/null || cp "$LIBS/$lib" "$APP/Contents/Frameworks/$lib"
+    copy_libs "$APP/Contents/Frameworks/$lib"
+  done
+}
+copy_libs "$WORK/x86_64"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -21,14 +35,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.mactimer</string>
 <key>CFBundleName</key><string>맥타이머</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>CFBundleDevelopmentRegion</key><string>ko</string>
-<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSMinimumSystemVersion</key><string>10.11</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+codesign --force --sign - --digest-algorithm=sha1,sha256 "$APP"/Contents/Frameworks/*.dylib
+codesign --force --sign - --digest-algorithm=sha1,sha256 "$APP"
 rm -rf "$NAME"
 mv "$APP" "$NAME"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PWD/$NAME"
